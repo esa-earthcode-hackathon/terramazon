@@ -24,9 +24,15 @@ import xarray as xr
 import zarr
 from distributed import Client, LocalCluster, WorkerPlugin, as_completed
 from rasterio.enums import Resampling
+import geopandas as gpd
+from concurrent.futures import ThreadPoolExecutor
+from shapely.geometry import box
+from shapely.prepared import prep
 
 log = logging.getLogger("s4f")
 ZARR3 = int(zarr.__version__.split(".")[0]) >= 3
+FOOTPRINT_CACHE = Path("logs") / "footprints.json"
+NAME_RE = re.compile(r"^([EW])(\d+(?:\.\d+)?)([NS])(\d+(?:\.\d+)?)_")
 
 
 # --------------------------------------------------------------------------- #
@@ -63,6 +69,11 @@ class Config:
     # execution
     max_inflight: int = 4
     retries: int = 2
+    # area-of-interest filter
+    aoi: str | None = None            # path to a GeoPackage (or any OGR-readable file)
+    aoi_layer: str | None = None      # layer name; default = first layer
+    aoi_where: str | None = None      # OGR SQL attribute filter, e.g. "biome = 'Amazon'"
+    aoi_buffer: float = 0.0           # degrees, applied in the tile CRS
 
     @property
     def storage_options(self) -> dict:
@@ -144,6 +155,80 @@ def open_cci(cfg: Config) -> xr.Dataset:
     if cci.rio.crs is None:
         cci = cci.rio.write_crs(cfg.cci_crs)
     return cci
+
+
+def load_aoi(cfg: Config):
+    """Read AOI polygons, reproject to the tile CRS, and return one prepared geometry."""
+    gdf = gpd.read_file(cfg.aoi, layer=cfg.aoi_layer, where=cfg.aoi_where, engine="pyogrio")
+    if gdf.empty:
+        raise SystemExit(f"AOI filter returned no features (where={cfg.aoi_where!r})")
+    if gdf.crs is None:
+        raise SystemExit("AOI file has no CRS; assign one before use")
+    gdf = gdf.to_crs(cfg.tile_crs)
+    geom = gdf.geometry
+    if cfg.aoi_buffer:
+        geom = geom.buffer(cfg.aoi_buffer)
+    union = geom.union_all() if hasattr(geom, "union_all") else geom.unary_union
+    log.info("AOI: %d features from %s", len(gdf), cfg.aoi)
+    return prep(union)
+
+
+def corner_from_name(url: str):
+    """Lower-left corner (lon, lat) parsed from the file name, or None."""
+    m = NAME_RE.match(Path(url).name)
+    if not m:
+        return None
+    ew, lon, ns, lat = m.groups()
+    return (-float(lon) if ew == "W" else float(lon),
+            -float(lat) if ns == "S" else float(lat))
+
+
+def tile_footprint(cfg: Config, url: str) -> list[float]:
+    """Exact bounding box, read from the tile's coordinates (slow path)."""
+    patch_botocore()
+    with xr.open_dataset(url, storage_options=cfg.storage_options, chunks={},
+                         consolidated=False) as ds:
+        x, y = ds["x"].values, ds["y"].values
+    hx = abs(float(x[1] - x[0])) / 2 if len(x) > 1 else 0.0
+    hy = abs(float(y[1] - y[0])) / 2 if len(y) > 1 else 0.0
+    return [float(x.min()) - hx, float(y.min()) - hy, float(x.max()) + hx, float(y.max()) + hy]
+
+
+def filter_tiles(cfg: Config, urls: list[str], sample: int = 3) -> list[str]:
+    aoi = load_aoi(cfg)
+    corners = {u: corner_from_name(u) for u in urls}
+    unparsed = [u for u, c in corners.items() if c is None]
+    if unparsed:
+        raise SystemExit(f"{len(unparsed)} tile names don't match the corner pattern, "
+                         f"e.g. {unparsed[0]}")
+
+    # Tile size + sanity check from a few real tiles (cached)
+    cache = json.loads(FOOTPRINT_CACHE.read_text()) if FOOTPRINT_CACHE.exists() else {}
+    probes = urls[:: max(1, len(urls) // sample)][:sample]
+    sizes = set()
+    for u in probes:
+        if u not in cache:
+            cache[u] = tile_footprint(cfg, u)
+        x0, y0, x1, y1 = cache[u]
+        cx, cy = corners[u]
+        tol = 0.01  # degrees, ~1 km; covers rounding in the file names
+        if abs(x0 - cx) > tol or abs(y0 - cy) > tol:
+            raise SystemExit(f"{Path(u).name}: name corner ({cx}, {cy}) != real corner "
+                             f"({x0}, {y0}); the name is not the lower-left corner")
+        sizes.add((round(x1 - x0, 2), round(y1 - y0, 2)))
+
+    FOOTPRINT_CACHE.parent.mkdir(exist_ok=True)
+    FOOTPRINT_CACHE.write_text(json.dumps(cache))
+    if len(sizes) != 1:
+        raise SystemExit(f"sampled tiles have different sizes: {sizes}")
+    w, h = sizes.pop()
+    log.info("tile size %.4f x %.4f deg (verified on %d tiles)", w, h, len(probes))
+
+    keep = [u for u in urls
+            if aoi.intersects(box(corners[u][0], corners[u][1],
+                                  corners[u][0] + w, corners[u][1] + h))]
+    log.info("AOI filter: %d of %d tiles intersect", len(keep), len(urls))
+    return keep
 
 
 # --------------------------------------------------------------------------- #
@@ -279,9 +364,17 @@ def run(cfg: Config, args) -> int:
     manifest = Path("logs") / "manifest.jsonl"   # kept locally, never published
 
     urls = list_tiles(cfg)
+    if cfg.aoi:
+        urls = filter_tiles(cfg, urls)
     if args.limit:
         urls = urls[: args.limit]
+
+    if args.list_only:
+        print("\n".join(urls))
+        return 0
+
     todo = [(tile_id(u), u) for u in urls if args.overwrite or not is_done(cfg, tile_id(u))]
+
     log.info("%d tiles found, %d to process", len(urls), len(todo))
     if not todo:
         return 0
@@ -353,6 +446,12 @@ def parse_args(argv=None):
     p.add_argument("--limit", type=int, help="process only the first N tiles")
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--aoi", help="GeoPackage (or other OGR file) with areas of interest")
+    p.add_argument("--aoi-layer", help="layer name (default: first layer)")
+    p.add_argument("--aoi-where", help="OGR attribute filter, e.g. \"name IN ('A','B')\"")
+    p.add_argument("--aoi-buffer", type=float, default=0.0, help="buffer in degrees")
+    p.add_argument("--list-only", action="store_true", help="print selected tiles and exit")
+
     return p.parse_args(argv)
 
 
@@ -362,5 +461,8 @@ if __name__ == "__main__":
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config(out_url=args.out_url, out_endpoint=args.out_endpoint,
                  public=not args.private, clevel=args.clevel,
-                 max_inflight=args.max_inflight)
+                 max_inflight=args.max_inflight,
+                 aoi=args.aoi, aoi_layer=args.aoi_layer,
+                 aoi_where=args.aoi_where, aoi_buffer=args.aoi_buffer)
+
     sys.exit(run(cfg, args))
