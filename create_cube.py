@@ -28,6 +28,8 @@ import geopandas as gpd
 from concurrent.futures import ThreadPoolExecutor
 from shapely.geometry import box
 from shapely.prepared import prep
+import rasterio
+import rioxarray as rxr
 
 log = logging.getLogger("s4f")
 ZARR3 = int(zarr.__version__.split(".")[0]) >= 3
@@ -74,6 +76,10 @@ class Config:
     aoi_layer: str | None = None      # layer name; default = first layer
     aoi_where: str | None = None      # OGR SQL attribute filter, e.g. "biome = 'Amazon'"
     aoi_buffer: float = 0.0           # degrees, applied in the tile CRS
+    jrc_url: str = ("https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/"
+                    "FOREST/GFT2020/LATEST/single-cog/JRC_GFT2020_V1_cog.tif")
+    jrc_purity: float = 0.80          # min. fraction for a dominant class
+    jrc_pad: float = 0.01             # degrees of source padding around the tile
 
     @property
     def storage_options(self) -> dict:
@@ -262,6 +268,40 @@ def match_to_tile(cfg: Config, store_name: str, years: list, template: xr.DataAr
     return np.stack(layers)
 
 
+JRC_CODES = ((1, "jrc_natural_pct", "Naturally regenerating forest (%)"),
+             (10, "jrc_primary_pct", "Primary forest (%)"),
+             (20, "jrc_planted_pct", "Planted or plantation forest (%)"))
+
+
+def match_jrc_to_tile(cfg: Config, template: xr.DataArray) -> np.ndarray:
+    """Return (4, y, x): three class percentages + dominant class (0 = no class passes purity)."""
+    minx, miny, maxx, maxy = template.rio.bounds()
+    p = cfg.jrc_pad
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+                      CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
+                      GDAL_HTTP_VERSION="1.1"):
+        src = rxr.open_rasterio(cfg.jrc_url, chunks=None).squeeze("band", drop=True)
+        sub = src.rio.clip_box(minx - p, miny - p, maxx + p, maxy + p,
+                               crs=template.rio.crs).load()
+
+    def avg(mask: xr.DataArray) -> np.ndarray:
+        out = mask.astype("float32").rio.reproject_match(template, resampling=Resampling.average)
+        return out.transpose("y", "x").values.astype("float32")
+
+    fractions = np.stack([avg(sub == code) for code, _, _ in JRC_CODES])
+    coverage = avg(xr.ones_like(sub))               # 1 where the JRC raster covers the pixel
+    valid = np.isfinite(coverage) & (coverage >= 0.999)
+
+    fractions = np.clip(np.nan_to_num(fractions), 0, 1)
+    codes = np.array([c for c, _, _ in JRC_CODES], dtype="float32")
+    dominant = np.where(fractions.max(axis=0) >= cfg.jrc_purity,
+                        codes[fractions.argmax(axis=0)], 0).astype("float32")
+
+    result = np.concatenate([100 * fractions, dominant[None]]).astype("float32")
+    result[:, ~valid] = np.nan
+    return result
+
+
 def build_tile(cfg: Config, url: str) -> xr.Dataset:
     ds = xr.open_dataset(url, storage_options=cfg.storage_options, chunks={})
     ds = ds[list(cfg.sel_vars)]
@@ -295,6 +335,17 @@ def build_tile(cfg: Config, url: str) -> xr.Dataset:
         )
         out[out_name] = (("year", "y", "x"), arr)
         out[out_name].attrs.update(units="Mg/ha", long_name=long_name)
+
+    jrc = da.from_delayed(
+        dask.delayed(match_jrc_to_tile)(cfg, template),
+        shape=(4, ny, nx), dtype="float32",
+    )
+    names = [(n, l) for _, n, l in JRC_CODES] + [
+        ("jrc_stratum", f"Dominant JRC class (1/10/20) passing {cfg.jrc_purity:.0%} purity; 0 = none")]
+    for i, (name, long_name) in enumerate(names):
+        out[name] = (("y", "x"), jrc[i])
+        out[name].attrs.update(long_name=long_name, reference_year=2020,
+                               units="%" if name.endswith("_pct") else "1")
 
     out = out.chunk({"year": 1, "y": cfg.chunk, "x": cfg.chunk})
     out = out.rio.write_crs(crs)
