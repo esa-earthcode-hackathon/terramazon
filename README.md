@@ -73,7 +73,7 @@ Terramazon compares two open above-ground biomass products, the ESA Climate Chan
 | Name                | Role                |
 |---------------------|---------------------|
 | Participant 1       |  Chaneil James
-| Participant 2       |  Daniel 
+| Participant 2       |  Daniel Kinalczyk
 | Participant 3       |  Gabriele Galli
 | Participant 4       |  Raul de Paula Pires
 | Participant 5       |  Sivasankar Arul
