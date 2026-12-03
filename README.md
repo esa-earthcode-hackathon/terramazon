@@ -24,17 +24,20 @@ preserve relative paths, but the dataset does not need to be added to git/GitHub
 
 You can start with a simple structure and as you progress you can refine it to contain more components. [Here](https://cookiecutter-data-science.drivendata.org/#directory-structure) is an example of a more elaborate structure for a data science project.
 
-## Project Name
+## Terramazon
 
-## One-line Description
+## A 
 
 ## Collaborators
 
 | Name                | Role                |
 |---------------------|---------------------|
-| Participant 1       |  |
-| Participant 2       |  |
-| Participant 3       |  |
+| Participant 1       |  Chaneil James
+| Participant 2       |  Daniel 
+| Participant 3       |  Gabriele Galli
+| Participant 4       |  Raul de Paula Pires
+| Participant 5       |  Sivasankar Arul
+
 
 
 
