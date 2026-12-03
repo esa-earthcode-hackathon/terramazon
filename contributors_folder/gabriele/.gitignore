@@ -1,0 +1,19 @@
+# Keep the Maracá comparison notebook and its local dependencies.
+/*
+!/.gitignore
+!/maraca_field_comparison.ipynb
+!/ab_analysis.py
+!/ab_official.py
+!/ab_outputs.py
+!/build_italy_reference.py
+
+# Keep the final comparison figures and the southern Italy reference dataset.
+!/real_output/
+/real_output/**
+!/real_output/maraca/
+!/real_output/maraca/2019/
+!/real_output/maraca/2019/maraca_scatter.png
+!/real_output/italy_reference/
+!/real_output/italy_reference/italy_infc_vs_cci_2015.png
+!/real_output/italy_reference/italy_reference_2015.gpkg
+!/real_output/italy_reference/README.md
