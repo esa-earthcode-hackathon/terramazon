@@ -2,6 +2,8 @@
 
 [`italy_reference_2015.gpkg`](italy_reference_2015.gpkg) provides an external reference for the PA1222 and PA1218 ecoregions. It also contains the 21 data pairs used in the [INFC–ESA CCI scatter plot](italy_infc_vs_cci_2015.png).
 
+The [reference comparison notebook](../../maraca_field_comparison.ipynb) reads the GeoPackage and plots the 2015 pairs.
+
 | Layer | Contents |
 | --- | --- |
 | `study_areas` | The two original project boundaries in WGS 84 (EPSG:4326). |
