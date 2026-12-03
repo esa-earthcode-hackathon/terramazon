@@ -9,19 +9,17 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import botocore.handlers
 import dask
 import dask.array as da
 import fsspec
-import numcodecs
 import numpy as np
-import rioxarray  # noqa: F401  (registers the .rio accessor)
+import rioxarray  # noqa: F401
 import s3fs
 import xarray as xr
-import zarr
 from distributed import Client, LocalCluster, WorkerPlugin, as_completed
 from rasterio.enums import Resampling
 import geopandas as gpd
@@ -30,23 +28,29 @@ from shapely.geometry import box
 from shapely.prepared import prep
 import rasterio
 import rioxarray as rxr
+import zarr
+from zarr.codecs import BloscCodec
 
+
+# logging setup
 log = logging.getLogger("s4f")
+
+# globals
 ZARR3 = int(zarr.__version__.split(".")[0]) >= 3
 FOOTPRINT_CACHE = Path("logs") / "footprints.json"
 NAME_RE = re.compile(r"^([EW])(\d+(?:\.\d+)?)([NS])(\d+(?:\.\d+)?)_")
 
 
-# --------------------------------------------------------------------------- #
-# Configuration
-# --------------------------------------------------------------------------- #
+# config section
 @dataclass(frozen=True)
 class Config:
     # input tiles
     endpoint_url: str = "https://s3.zih.tu-dresden.de"
     bucket: str = "erscube:sense4fire"
-    node: str = "output/300m/Amazon/"
-    sel_vars: tuple = ("bm_wood", "bm_herb")
+    node: str = "output/300m/Amazon/"  # "output/300m/Amazon/"
+    corner: str = "ll"
+    name_contains: str | None = None
+    sel_vars: tuple = ("bm_wood", "bm_herb", "bm_agb")
     # CCI biomass store
     cci_store: str = (
         "https://s3.gfz.de/dog.atlaseo-glm.eo-gridded-data"
@@ -63,23 +67,49 @@ class Config:
     quantiles: tuple = (0.2, 0.4, 0.5, 0.6, 0.8, 0.95)
     chunk: int = 512
     pad_deg: float = 0.05
-    # output
-    out_url: str = "out"                      # local path or s3://bucket/prefix
-    out_endpoint: str | None = None           # S3 endpoint of the *output* bucket
-    public: bool = True                       # write objects with ACL public-read
-    clevel: int = 9                           # Blosc/zstd level (max 9)
-    # execution
+    # outputs **
+    # local path or s3://bucket/prefix
+    out_url: str = "out"
+    # S3 endpoint of the *output* bucket
+    out_endpoint: str | None = None
+    # write objects with ACL public-read
+    public: bool = True
+    # Blosc/zstd level (max 9)
+    clevel: int = 9
+    # execution **
     max_inflight: int = 4
     retries: int = 2
-    # area-of-interest filter
-    aoi: str | None = None            # path to a GeoPackage (or any OGR-readable file)
-    aoi_layer: str | None = None      # layer name; default = first layer
-    aoi_where: str | None = None      # OGR SQL attribute filter, e.g. "biome = 'Amazon'"
-    aoi_buffer: float = 0.0           # degrees, applied in the tile CRS
+    # area-of-interest filter **
+    # path to a GeoPackage (or any OGR-readable file)
+    aoi: str | None = None
+    # layer name; default = first layer
+    aoi_layer: str | None = None
+    # OGR SQL attribute filter, e.g. "biome = 'Amazon'"
+    aoi_where: str | None = None
+    # degrees, applied in the tile CRS
+    aoi_buffer: float = 0.0
     jrc_url: str = ("https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/"
                     "FOREST/GFT2020/LATEST/single-cog/JRC_GFT2020_V1_cog.tif")
-    jrc_purity: float = 0.80          # min. fraction for a dominant class
-    jrc_pad: float = 0.01             # degrees of source padding around the tile
+    # min. fraction for a dominant class
+    jrc_purity: float = 0.80
+    # degrees of source padding around the tile
+    jrc_pad: float = 0.01
+    out_key: str | None = None
+    out_secret: str | None = None
+    hansen_version: str = "GFC-2024-v1.12"
+    hansen_base: str = ("/vsicurl/https://storage.googleapis.com/"
+                        "earthenginepartners-hansen")
+    # lossyear 1..24 -> 2001..2024, pls read the hansen docs for more info
+    hansen_last_year: int = 2024
+    # % canopy closure that counts as forest
+    hansen_canopy: float = 30.0
+    # degrees of source padding around the tile
+    hansen_pad: float = 0.002
+    gedi_path: str = ("/data/data1/GEDI/01_incoming/GEDI04_B/GEDI_L4B_Gridded_Biomass_V2_1_2299/"
+                      "GEDI_L4B_Gridded_Biomass_V2_1_2299/data/GEDI04_B_MW019MW223_02_002_02_R01000M_MI.tif")
+    # degrees of source padding (about 2 cells of 1 km)
+    gedi_pad: float = 0.02
+
 
     @property
     def storage_options(self) -> dict:
@@ -91,16 +121,11 @@ class Config:
 
     @property
     def out_fs_options(self) -> dict:
-        """Options for the output filesystem. Credentials come from the environment."""
         if not self.is_s3_out:
             return {}
-        opts: dict = {}
-        key = os.environ.get("S4F_OUT_KEY") or os.environ.get("AWS_ACCESS_KEY_ID")
-        secret = os.environ.get("S4F_OUT_SECRET") or os.environ.get("AWS_SECRET_ACCESS_KEY")
-        if not (key and secret):
-            raise SystemExit("Set S4F_OUT_KEY and S4F_OUT_SECRET (or AWS_ACCESS_KEY_ID/"
-                             "AWS_SECRET_ACCESS_KEY) to write to S3.")
-        opts.update(key=key, secret=secret)
+        if not (self.out_key and self.out_secret):
+            raise RuntimeError("Output credentials missing in Config")
+        opts: dict = dict(key=self.out_key, secret=self.out_secret)
         if self.out_endpoint:
             opts["client_kwargs"] = {"endpoint_url": self.out_endpoint}
         if self.public:
@@ -108,9 +133,7 @@ class Config:
         return opts
 
 
-# --------------------------------------------------------------------------- #
-# Worker setup
-# --------------------------------------------------------------------------- #
+# workers
 def patch_botocore() -> None:
     botocore.handlers.VALID_BUCKET = re.compile(r"^[a-zA-Z0-9.\-_:]{1,255}$")
 
@@ -129,12 +152,14 @@ def normalize_scheduler(addr: str) -> str:
     return "tcp://" + addr
 
 
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
+# helper funcs
 def list_tiles(cfg: Config) -> list[str]:
     fs = s3fs.S3FileSystem(**cfg.storage_options)
-    return sorted(fs.unstrip_protocol(p) for p in fs.ls(f"{cfg.bucket}/{cfg.node}"))
+    urls = sorted(fs.unstrip_protocol(p) for p in fs.ls(f"{cfg.bucket}/{cfg.node}"))
+    if cfg.name_contains:
+        urls = [u for u in urls if cfg.name_contains in Path(u).name]
+        log.info("name filter %r: %d tiles", cfg.name_contains, len(urls))
+    return urls
 
 
 def tile_id(url: str) -> str:
@@ -208,7 +233,6 @@ def filter_tiles(cfg: Config, urls: list[str], sample: int = 3) -> list[str]:
         raise SystemExit(f"{len(unparsed)} tile names don't match the corner pattern, "
                          f"e.g. {unparsed[0]}")
 
-    # Tile size + sanity check from a few real tiles (cached)
     cache = json.loads(FOOTPRINT_CACHE.read_text()) if FOOTPRINT_CACHE.exists() else {}
     probes = urls[:: max(1, len(urls) // sample)][:sample]
     sizes = set()
@@ -217,10 +241,11 @@ def filter_tiles(cfg: Config, urls: list[str], sample: int = 3) -> list[str]:
             cache[u] = tile_footprint(cfg, u)
         x0, y0, x1, y1 = cache[u]
         cx, cy = corners[u]
-        tol = 0.01  # degrees, ~1 km; covers rounding in the file names
-        if abs(x0 - cx) > tol or abs(y0 - cy) > tol:
-            raise SystemExit(f"{Path(u).name}: name corner ({cx}, {cy}) != real corner "
-                             f"({x0}, {y0}); the name is not the lower-left corner")
+        rx, ry = (x0, y0) if cfg.corner == "ll" else (x0, y1)
+        tol = 0.01
+        if abs(rx - cx) > tol or abs(ry - cy) > tol:
+            raise SystemExit(f"{Path(u).name}: name corner ({cx}, {cy}) != real {cfg.corner} corner "
+                             f"({rx}, {ry}); check --corner")
         sizes.add((round(x1 - x0, 2), round(y1 - y0, 2)))
 
     FOOTPRINT_CACHE.parent.mkdir(exist_ok=True)
@@ -230,16 +255,17 @@ def filter_tiles(cfg: Config, urls: list[str], sample: int = 3) -> list[str]:
     w, h = sizes.pop()
     log.info("tile size %.4f x %.4f deg (verified on %d tiles)", w, h, len(probes))
 
-    keep = [u for u in urls
-            if aoi.intersects(box(corners[u][0], corners[u][1],
-                                  corners[u][0] + w, corners[u][1] + h))]
+    def footprint(u):
+        cx, cy = corners[u]
+        return box(cx, cy, cx + w, cy + h) if cfg.corner == "ll" else box(cx, cy - h, cx + w, cy)
+
+    keep = [u for u in urls if aoi.intersects(footprint(u))]
+
     log.info("AOI filter: %d of %d tiles intersect", len(keep), len(urls))
     return keep
 
 
-# --------------------------------------------------------------------------- #
-# Science
-# --------------------------------------------------------------------------- #
+# drivers
 def annual_percentiles(ds: xr.Dataset, quantiles) -> xr.Dataset:
     ds = ds.chunk({"time": -1})
     q = ds.groupby("time.year").quantile(list(quantiles), dim="time", skipna=True)
@@ -302,8 +328,21 @@ def match_jrc_to_tile(cfg: Config, template: xr.DataArray) -> np.ndarray:
     return result
 
 
+def match_gedi_to_tile(cfg: Config, template: xr.DataArray) -> np.ndarray:
+    """Return (y, x): GEDI L4B mean AGBD (Mg/ha) resampled to the tile grid."""
+    minx, miny, maxx, maxy = template.rio.bounds()
+    p = cfg.gedi_pad
+    with xr.open_dataset(cfg.gedi_path, engine="rasterio", mask_and_scale=True) as ds:
+        ds = ds.rename({"band_data": "gedi_mean_biomass"})
+        src = ds["gedi_mean_biomass"].squeeze("band", drop=True)
+        sub = src.rio.clip_box(minx - p, miny - p, maxx + p, maxy + p,
+                               crs=template.rio.crs).load()
+    matched = sub.rio.reproject_match(template, resampling=Resampling.nearest)
+    return matched.transpose("y", "x").values.astype("float32")
+
+
 def build_tile(cfg: Config, url: str) -> xr.Dataset:
-    ds = xr.open_dataset(url, storage_options=cfg.storage_options, chunks={})
+    ds = xr.open_dataset(url, storage_options=cfg.storage_options, chunks={}, consolidated=False)
     ds = ds[list(cfg.sel_vars)]
     ds["bm_combined"] = ds["bm_wood"] + ds["bm_herb"]
 
@@ -347,7 +386,39 @@ def build_tile(cfg: Config, url: str) -> xr.Dataset:
         out[name].attrs.update(long_name=long_name, reference_year=2020,
                                units="%" if name.endswith("_pct") else "1")
 
-    out = out.chunk({"year": 1, "y": cfg.chunk, "x": cfg.chunk})
+    if max(years) > cfg.hansen_last_year or min(years) < 2001:
+        raise ValueError(f"cube years {years} outside Hansen range 2001-{cfg.hansen_last_year}")
+    han = da.from_delayed(
+        dask.delayed(match_hansen_to_tile)(cfg, template, years),
+        shape=(3 + 2 * len(years), ny, nx), dtype="float32",
+    )
+    n = len(years)
+    out["hansen_treecover2000_pct"] = (("y", "x"), han[0])
+    out["hansen_forest2000_pct"] = (("y", "x"), han[1])
+    out["hansen_loss_prior_pct"] = (("y", "x"), han[2])
+    out["hansen_loss_pct"] = (("year", "y", "x"), han[3:3 + n])
+    out["hansen_loss_cum_pct"] = (("year", "y", "x"), han[3 + n:])
+    src = f"Hansen/UMD/Google/USGS/NASA {cfg.hansen_version}"
+    out["hansen_treecover2000_pct"].attrs.update(
+        long_name="Mean canopy closure in 2000 over land (Hansen GFC)", units="%", reference_year=2000, source=src)
+    out["hansen_forest2000_pct"].attrs.update(
+        long_name=f"Forest cover in 2000 (canopy > {cfg.hansen_canopy:.0f} %, land)", units="%", source=src)
+    out["hansen_loss_prior_pct"].attrs.update(
+        long_name=f"Forest loss 2001-{years[0] - 1} as % of cell area (forest of 2000 only)", units="%", source=src)
+    out["hansen_loss_pct"].attrs.update(
+        long_name="Forest loss in the given year as % of cell area (forest of 2000, first loss event only)",
+        units="%", source=src)
+    out["hansen_loss_cum_pct"].attrs.update(
+        long_name="Cumulative forest loss 2001 to the given year (inclusive) as % of cell area, forest of 2000 only",
+        units="%", source=src)
+
+    out["gedi_mean_biomass"] = (("y", "x"), match_gedi_to_tile(cfg, template))
+    out["gedi_mean_biomass"].attrs.update(
+        long_name="GEDI L4B mean aboveground biomass density, 1 km, mission weeks 19-223 (V2.1)",
+        units="Mg/ha", source="NASA GEDI L4B Gridded Biomass V2.1", native_resolution_m=1000)
+
+    out = out.astype({v: "float32" for v in out.data_vars})
+    out = out.chunk({"year": -1, "y": -1, "x": -1})
     out = out.rio.write_crs(crs)
     out.attrs.update(
         source_tile=url, cci_store=cfg.cci_store, quantiles=list(cfg.quantiles),
@@ -358,14 +429,96 @@ def build_tile(cfg: Config, url: str) -> xr.Dataset:
     return out
 
 
-# --------------------------------------------------------------------------- #
-# Output: compression, S3 writing, completion marker
-# --------------------------------------------------------------------------- #
+def hansen_tile_names(bounds) -> list[str]:
+    """Names of all 10-degree Hansen tiles intersecting (minx, miny, maxx, maxy)."""
+    minx, miny, maxx, maxy = bounds
+    eps = 1e-9
+    lons = range(int(np.floor(minx / 10)), int(np.floor((maxx - eps) / 10)) + 1)
+    tops = range(int(np.ceil((miny + eps) / 10)), int(np.ceil(maxy / 10)) + 1)
+    names = []
+    for t in tops:
+        for l in lons:
+            lat = f"{abs(t * 10):02d}{'N' if t >= 0 else 'S'}"
+            lon = f"{abs(l * 10):03d}{'E' if l >= 0 else 'W'}"
+            names.append(f"{lat}_{lon}")
+    return names
+
+
+def _read_hansen(cfg: Config, layer: str, bounds):
+    """Mosaic one Hansen layer over `bounds`; returns (array, transform) or None."""
+    from rasterio.merge import merge
+    srcs = []
+    try:
+        for name in hansen_tile_names(bounds):
+            url = f"{cfg.hansen_base}/{cfg.hansen_version}/Hansen_{cfg.hansen_version}_{layer}_{name}.tif"
+            try:
+                srcs.append(rasterio.open(url))
+            except rasterio.errors.RasterioIOError as e:
+                log.warning("Hansen tile %s/%s unavailable: %s", layer, name, e)
+                continue
+        if not srcs:
+            return None
+        arr, tf = merge(srcs, bounds=bounds, nodata=0, indexes=[1])
+        return arr[0], tf
+    finally:
+        for s in srcs:
+            s.close()
+
+
+def match_hansen_to_tile(cfg: Config, template: xr.DataArray, years: list) -> np.ndarray:
+    """Return (3 + len(years), y, x), all in %:
+    [0] mean tree cover 2000, [1] forest 2000, [2] loss before years[0], [3:] loss per year."""
+    minx, miny, maxx, maxy = template.rio.bounds()
+    p = cfg.hansen_pad
+    bounds = (minx - p, miny - p, maxx + p, maxy + p)
+    ny, nx = template.shape
+    out = np.full((3 + 2 * len(years), ny, nx), np.nan, dtype="float32")
+
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+                      CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
+                      GDAL_HTTP_VERSION="1.1"):
+        layers = {n: _read_hansen(cfg, n, bounds) for n in ("treecover2000", "lossyear", "datamask")}
+    if any(v is None for v in layers.values()):
+        return out
+    tc, tf = layers["treecover2000"]
+    ly, _ = layers["lossyear"]
+    dm, _ = layers["datamask"]
+
+    h, w = tc.shape
+    xs = tf.c + (np.arange(w) + 0.5) * tf.a
+    ys = tf.f + (np.arange(h) + 0.5) * tf.e
+
+    def avg(a: np.ndarray) -> np.ndarray:
+        da_ = xr.DataArray(a.astype("float32"), dims=("y", "x"), coords={"y": ys, "x": xs})
+        da_ = da_.rio.write_crs("EPSG:4326").rio.set_spatial_dims(x_dim="x", y_dim="y")
+        m = da_.rio.reproject_match(template, resampling=Resampling.average)
+        return np.nan_to_num(m.transpose("y", "x").values.astype("float32"))
+
+    land = dm == 1
+    forest = (tc > cfg.hansen_canopy) & land
+    land_frac = avg(land)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out[0] = np.where(land_frac > 0, avg(np.where(land, tc, 0)) / land_frac, np.nan)
+    out[1] = 100 * avg(forest)
+    out[2] = 100 * avg(forest & (ly >= 1) & (ly < years[0] - 2000))
+    for i, y in enumerate(years):
+        out[3 + i] = 100 * avg(forest & (ly == y - 2000))
+        out[3 + len(years) + i] = 100 * avg(forest & (ly >= 1) & (ly <= y - 2000))
+    return out
+
+
+# writer
 def make_encoding(cfg: Config, ds: xr.Dataset) -> dict:
-    codec = numcodecs.Blosc(cname="zstd", clevel=cfg.clevel, shuffle=numcodecs.Blosc.BITSHUFFLE)
-    key = "compressors" if ZARR3 else "compressor"
-    val = [codec] if ZARR3 else codec
-    return {v: {key: val} for v in ds.data_vars}
+    codec = BloscCodec(cname="zstd", clevel=cfg.clevel, shuffle="bitshuffle")
+    enc = {}
+    for name, v in ds.data_vars.items():
+        if v.ndim == 3:
+            ny, nx = v.shape[1:]
+            enc[name] = dict(chunks=(1, ny, nx), shards=(v.shape[0], ny, nx),
+                             compressors=[codec])
+        else:
+            enc[name] = dict(chunks=v.shape, compressors=[codec])
+    return enc
 
 
 def out_fs(cfg: Config):
@@ -380,10 +533,23 @@ def is_done(cfg: Config, tid: str) -> bool:
     return out_fs(cfg).exists(f"{tile_path(cfg, tid)}/.done")
 
 
-def _finalize(_write_result, cfg: Config, path: str) -> str:
-    """Runs after all chunks are written: consolidate metadata, then mark done."""
-    fs = out_fs(cfg)
-    zarr.consolidate_metadata(fs.get_mapper(path))
+def _finalize(_write_result, cfg, path, expected):
+    import time
+    import s3fs
+    import xarray as xr
+    import zarr
+
+    opts = cfg.out_fs_options
+
+    g = zarr.open_group(path, mode="r+", zarr_format=3,
+                        use_consolidated=False, storage_options=opts)
+    zarr.consolidate_metadata(g.store, zarr_format=3)
+
+    ds = xr.open_zarr(path, zarr_format=3, consolidated=True, storage_options=opts)
+    if len(ds.data_vars) != expected:
+        raise RuntimeError(f"{path}: {len(ds.data_vars)} variables, expected {expected}")
+
+    fs = s3fs.S3FileSystem(**opts)
     fs.pipe(f"{path}/.done", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()).encode())
     return path
 
@@ -391,14 +557,14 @@ def _finalize(_write_result, cfg: Config, path: str) -> str:
 def write_tile(cfg: Config, tid: str, tile: xr.Dataset):
     path = tile_path(cfg, tid)
     fs = out_fs(cfg)
-    if fs.exists(path):          # remove partial output from interrupted runs
+    # partially finished runs are removed
+    if fs.exists(path):
         fs.rm(path, recursive=True)
-    kwargs = dict(zarr_format=2) if ZARR3 else {}
     write = tile.to_zarr(
         fs.get_mapper(path), mode="w", compute=False, consolidated=False,
-        encoding=make_encoding(cfg, tile), **kwargs,
+        zarr_format=3, encoding=make_encoding(cfg, tile),
     )
-    return dask.delayed(_finalize)(write, cfg, path)
+    return dask.delayed(_finalize)(write, cfg, path, len(tile.data_vars))
 
 
 def record(manifest: Path, **row) -> None:
@@ -406,13 +572,11 @@ def record(manifest: Path, **row) -> None:
         f.write(json.dumps(row) + "\n")
 
 
-# --------------------------------------------------------------------------- #
-# Driver
-# --------------------------------------------------------------------------- #
+# drivers
 def run(cfg: Config, args) -> int:
     patch_botocore()
     Path("logs").mkdir(exist_ok=True)
-    manifest = Path("logs") / "manifest.jsonl"   # kept locally, never published
+    manifest = Path("logs") / "manifest.jsonl"
 
     urls = list_tiles(cfg)
     if cfg.aoi:
@@ -502,18 +666,31 @@ def parse_args(argv=None):
     p.add_argument("--aoi-where", help="OGR attribute filter, e.g. \"name IN ('A','B')\"")
     p.add_argument("--aoi-buffer", type=float, default=0.0, help="buffer in degrees")
     p.add_argument("--list-only", action="store_true", help="print selected tiles and exit")
+    p.add_argument("--node", default=Config.node, help="input prefix inside the bucket")
+    p.add_argument("--name-contains", help="only tiles whose file name contains this string, e.g. S211")
+    p.add_argument("--corner", choices=["ll", "ul"], default="ll",
+                   help="corner that the tile name refers to (lower-left or upper-left)")
 
     return p.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
+
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
-    cfg = Config(out_url=args.out_url, out_endpoint=args.out_endpoint,
+
+    key = os.environ.get("S4F_OUT_KEY") or os.environ.get("AWS_ACCESS_KEY_ID")
+    secret = os.environ.get("S4F_OUT_SECRET") or os.environ.get("AWS_SECRET_ACCESS_KEY")
+    if args.out_url.startswith("s3://") and not args.list_only and not (key and secret):
+        sys.exit("Set S4F_OUT_KEY and S4F_OUT_SECRET to write to S3.")
+
+    cfg = Config(node=args.node, name_contains=args.name_contains, corner=args.corner,
+                 out_url=args.out_url, out_endpoint=args.out_endpoint,
                  public=not args.private, clevel=args.clevel,
                  max_inflight=args.max_inflight,
                  aoi=args.aoi, aoi_layer=args.aoi_layer,
-                 aoi_where=args.aoi_where, aoi_buffer=args.aoi_buffer)
+                 aoi_where=args.aoi_where, aoi_buffer=args.aoi_buffer,
+                 out_key=key, out_secret=secret)
 
     sys.exit(run(cfg, args))
