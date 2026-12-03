@@ -1,11 +1,11 @@
 # Terramazon biomass reference comparisons
 
-The [comparison notebook](maraca_field_comparison.ipynb) reads both reference datasets from this directory. The figures report aboveground biomass (AGB) in kg/m² and use a dashed 1:1 line to show where estimates agree exactly.
+The [comparison notebook](../../final_notebooks/ground_truth_comparison/maraca_field_comparison.ipynb) reads both reference datasets from the repository's `data/` directory. The figures report aboveground biomass (AGB) in kg/m² and use a dashed 1:1 line to show where estimates agree exactly.
 
 | Comparison | Reference dataset | Figure |
 | --- | --- | --- |
-| Maracá, Brazil, 2019 | [Field plot GeoPackage](real_output/maraca/2019/maraca_reference_2019.gpkg) | [Maracá vs Sense4Fire and ESA CCI](real_output/maraca/2019/maraca_scatter.png) |
-| Southern Italy, 2015 | [INFC2015 GeoPackage](real_output/italy_reference/italy_reference_2015.gpkg) | [INFC vs ESA CCI](real_output/italy_reference/italy_infc_vs_cci_2015.png) |
+| Maracá, Brazil, 2019 | [Field plot GeoPackage](../../data/maraca_reference_2019.gpkg) | [Maracá vs Sense4Fire and ESA CCI](real_output/maraca/2019/maraca_scatter.png) |
+| Southern Italy, 2015 | [INFC2015 GeoPackage](../../data/italy_reference_2015.gpkg) | [INFC vs ESA CCI](real_output/italy_reference/italy_infc_vs_cci_2015.png) |
 
 ## Maracá field comparison, 2019
 
@@ -19,7 +19,7 @@ The Italian reference contains 40 mapped forest strata in ecoregions PA1222 and 
 
 ## Run the notebook
 
-Open the notebook from this directory or the Terramazon repository root. The verified environment uses xarray 2025.1.0, Zarr 3.0.10, Dask, fsspec, aiohttp, requests, NumPy, pandas, GeoPandas, Pyogrio, Shapely 2, pyproj, Matplotlib, and IPython.
+Run the notebook from `final_notebooks/ground_truth_comparison/` or the Terramazon repository root. The verified environment uses xarray 2025.1.0, Zarr 3.0.10, Dask, fsspec, aiohttp, requests, NumPy, pandas, GeoPandas, Pyogrio, Shapely 2, pyproj, Matplotlib, and IPython.
 
-- Run sections 1–4 for Maracá. The notebook reads the field GeoPackage locally and streams the 2019 satellite values from the public Terramazon tile over HTTPS. It exports the matched records, summary, and figure under `real_output/maraca/2019/`.
+- Run sections 1–4 for Maracá. The notebook reads the field GeoPackage locally and streams the 2019 satellite values from the public Terramazon tile over HTTPS. It exports the matched records, summary, and figure under `contributors_folder/gabriele/real_output/maraca/2019/`.
 - Run the setup cell and section 5 for Italy. The notebook reads the saved comparisons from the Italian GeoPackage and recomputes the scatter plot and correlations locally.

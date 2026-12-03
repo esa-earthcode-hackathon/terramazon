@@ -1,8 +1,8 @@
 # Southern Italy INFC2015 biomass reference
 
-[`italy_reference_2015.gpkg`](italy_reference_2015.gpkg) provides an external reference for the PA1222 and PA1218 ecoregions. It also contains the 21 data pairs used in the [INFC–ESA CCI scatter plot](italy_infc_vs_cci_2015.png).
+[`italy_reference_2015.gpkg`](../../../../data/italy_reference_2015.gpkg) provides an external reference for the PA1222 and PA1218 ecoregions. It also contains the 21 data pairs used in the [INFC–ESA CCI scatter plot](italy_infc_vs_cci_2015.png).
 
-The [reference comparison notebook](../../maraca_field_comparison.ipynb) reads the GeoPackage and plots the 2015 pairs.
+The [reference comparison notebook](../../../../final_notebooks/ground_truth_comparison/maraca_field_comparison.ipynb) reads the GeoPackage and plots the 2015 pairs.
 
 | Layer | Contents |
 | --- | --- |
@@ -18,12 +18,12 @@ The comparison table preserves the pilot's ESA CCI v7.0 results from 2015. The p
 
 ## Use with the datacube
 
-Read `infc_reference_strata` with GeoPandas. Select the 2015 biomass layer, project the support polygons to the cube's CRS and aggregate valid grid cells by stratum. Use the same covered areas to combine the satellite and inventory means. Carry coverage and the biomass-pool definition into the comparison. The GeoPackage can be used independently of the pilot CCI grid.
+Read `infc_reference_strata` with GeoPandas from the repository root. Select the 2015 biomass layer, project the support polygons to the cube's CRS and aggregate valid grid cells by stratum. Use the same covered areas to combine the satellite and inventory means. Carry coverage and the biomass-pool definition into the comparison. The GeoPackage can be used independently of the pilot CCI grid.
 
 ```python
 import geopandas as gpd
 
-strata = gpd.read_file("italy_reference_2015.gpkg", layer="infc_reference_strata")
+strata = gpd.read_file("data/italy_reference_2015.gpkg", layer="infc_reference_strata")
 ```
 
 [`build_italy_reference.py`](../../build_italy_reference.py) rebuilds the reference using the pinned FIRE-TRACE inputs. Pass the original project AOI file with `--aoi`, or use the published GeoPackage with `--aoi-layer study_areas`. Use `--cci-pairs` to attach the pilot pairs from a CSV with the comparison layer's AGB and coverage columns. Use `--output` to build a separate copy.
